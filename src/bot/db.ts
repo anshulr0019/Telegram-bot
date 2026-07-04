@@ -1,0 +1,474 @@
+/**
+ * Lightweight DB helpers for the bot layer.
+ * All queries go through Drizzle ORM via the shared db client.
+ */
+import { db } from "@/db";
+import { eq, and, or, ne, sql, notInArray, inArray, gte, lte, desc, asc } from "drizzle-orm";
+import {
+  users,
+  likes,
+  skips,
+  matches,
+  favorites,
+  blocks,
+  reports,
+  meetups,
+  meetupParticipants,
+  notifications,
+  adminLogs,
+} from "@/db/schema";
+
+export type User = typeof users.$inferSelect;
+export type NewUser = typeof users.$inferInsert;
+
+// ─── User Helpers ─────────────────────────────────────────────────────────────
+
+export async function findUserByTelegramId(telegramId: number): Promise<User | undefined> {
+  const rows = await db
+    .select()
+    .from(users)
+    .where(eq(users.telegramId, telegramId))
+    .limit(1);
+  return rows[0];
+}
+
+export async function findUserById(id: number): Promise<User | undefined> {
+  const rows = await db.select().from(users).where(eq(users.id, id)).limit(1);
+  return rows[0];
+}
+
+export async function upsertUser(
+  telegramId: number,
+  data: Partial<NewUser>
+): Promise<User> {
+  const existing = await findUserByTelegramId(telegramId);
+  if (existing) {
+    const rows = await db
+      .update(users)
+      .set({ ...data, updatedAt: new Date() })
+      .where(eq(users.telegramId, telegramId))
+      .returning();
+    return rows[0];
+  } else {
+    const rows = await db
+      .insert(users)
+      .values({ telegramId, ...data })
+      .returning();
+    return rows[0];
+  }
+}
+
+export async function updateUser(id: number, data: Partial<NewUser>): Promise<User> {
+  const rows = await db
+    .update(users)
+    .set({ ...data, updatedAt: new Date() })
+    .where(eq(users.id, id))
+    .returning();
+  return rows[0];
+}
+
+export async function updateUserStatus(
+  telegramId: number,
+  status: "online" | "offline" | "busy" | "invisible"
+) {
+  await db
+    .update(users)
+    .set({ status, lastSeen: new Date(), updatedAt: new Date() })
+    .where(eq(users.telegramId, telegramId));
+}
+
+// ─── Profile Completion ───────────────────────────────────────────────────────
+
+export function calcCompletion(user: User): number {
+  let score = 0;
+  if (user.name) score += 10;
+  if (user.age) score += 5;
+  if (user.gender) score += 5;
+  if (user.city) score += 5;
+  if (user.state) score += 5;
+  if (user.bio) score += 10;
+  if (user.occupation) score += 5;
+  const interests = (user.interests as string[]) || [];
+  if (interests.length > 0) score += 10;
+  const photos = (user.photos as { fileId: string }[]) || [];
+  if (photos.length >= 1) score += 10;
+  if (photos.length >= 2) score += 5;
+  if (photos.length >= 3) score += 3;
+  if (photos.length >= 4) score += 2;
+  if (user.voiceIntroFileId) score += 10;
+  if (user.videoIntroFileId) score += 5;
+  if (user.phoneVerified) score += 5;
+  if (user.photoVerified) score += 5;
+  return Math.min(score, 100);
+}
+
+// ─── Match Helpers ────────────────────────────────────────────────────────────
+
+export async function getLikedIds(userId: number): Promise<number[]> {
+  const rows = await db
+    .select({ toUserId: likes.toUserId })
+    .from(likes)
+    .where(eq(likes.fromUserId, userId));
+  return rows.map((r) => r.toUserId);
+}
+
+export async function getSkippedIds(userId: number): Promise<number[]> {
+  const rows = await db
+    .select({ toUserId: skips.toUserId })
+    .from(skips)
+    .where(eq(skips.fromUserId, userId));
+  return rows.map((r) => r.toUserId);
+}
+
+export async function getBlockedIds(userId: number): Promise<number[]> {
+  const rows = await db
+    .select({ blockedId: blocks.blockedId })
+    .from(blocks)
+    .where(eq(blocks.blockerId, userId));
+  return rows.map((r) => r.blockedId);
+}
+
+export async function getBlockedByIds(userId: number): Promise<number[]> {
+  const rows = await db
+    .select({ blockerId: blocks.blockerId })
+    .from(blocks)
+    .where(eq(blocks.blockedId, userId));
+  return rows.map((r) => r.blockerId);
+}
+
+export async function findCandidate(
+  currentUser: User,
+  extraExclude: number[] = []
+): Promise<User | undefined> {
+  const likedIds = await getLikedIds(currentUser.id);
+  const skippedIds = await getSkippedIds(currentUser.id);
+  const blockedIds = await getBlockedIds(currentUser.id);
+  const blockedByIds = await getBlockedByIds(currentUser.id);
+
+  const excludeIds = [
+    currentUser.id,
+    ...likedIds,
+    ...skippedIds,
+    ...blockedIds,
+    ...blockedByIds,
+    ...extraExclude,
+  ];
+
+  const minAge = currentUser.filterMinAge ?? 18;
+  const maxAge = currentUser.filterMaxAge ?? 50;
+
+  const conditions = [
+    eq(users.registrationFinished, true),
+    eq(users.isBanned, false),
+    eq(users.isShadowBanned, false),
+    eq(users.isHidden, false),
+    gte(users.age, minAge),
+    lte(users.age, maxAge),
+    notInArray(users.id, excludeIds.length > 0 ? excludeIds : [-1]),
+  ];
+
+  // Gender filter
+  if (currentUser.filterGender) {
+    conditions.push(eq(users.gender, currentUser.filterGender));
+  } else {
+    // Default opposite gender
+    const opposite = currentUser.gender === "male" ? "female" : "male";
+    conditions.push(eq(users.gender, opposite as "male" | "female" | "other"));
+  }
+
+  // City filter if no GPS
+  if (currentUser.city && !currentUser.latitude) {
+    conditions.push(eq(users.city, currentUser.city));
+  }
+
+  // Verified only
+  if (currentUser.filterVerifiedOnly) {
+    conditions.push(eq(users.photoVerified, true));
+  }
+
+  // Online only
+  if (currentUser.filterOnlineOnly) {
+    conditions.push(eq(users.status, "online"));
+  }
+
+  const rows = await db
+    .select()
+    .from(users)
+    .where(and(...conditions))
+    .orderBy(desc(users.lastSeen))
+    .limit(1);
+
+  return rows[0];
+}
+
+export async function addLike(
+  fromId: number,
+  toId: number,
+  isSuperLike = false
+): Promise<{ matched: boolean }> {
+  // Insert like (ignore if already exists)
+  await db
+    .insert(likes)
+    .values({ fromUserId: fromId, toUserId: toId, isSuperLike })
+    .onConflictDoNothing();
+
+  // Check if mutual
+  const mutual = await db
+    .select()
+    .from(likes)
+    .where(and(eq(likes.fromUserId, toId), eq(likes.toUserId, fromId)))
+    .limit(1);
+
+  if (mutual.length > 0) {
+    // Create match (bidirectional)
+    const [u1, u2] = fromId < toId ? [fromId, toId] : [toId, fromId];
+    await db
+      .insert(matches)
+      .values({ user1Id: u1, user2Id: u2 })
+      .onConflictDoNothing();
+    return { matched: true };
+  }
+  return { matched: false };
+}
+
+export async function addSkip(fromId: number, toId: number): Promise<void> {
+  await db
+    .insert(skips)
+    .values({ fromUserId: fromId, toUserId: toId })
+    .onConflictDoNothing();
+}
+
+export async function undoLastSkip(userId: number): Promise<number | null> {
+  const lastSkip = await db
+    .select()
+    .from(skips)
+    .where(eq(skips.fromUserId, userId))
+    .orderBy(desc(skips.createdAt))
+    .limit(1);
+  if (!lastSkip[0]) return null;
+  const skippedId = lastSkip[0].toUserId;
+  await db.delete(skips).where(eq(skips.id, lastSkip[0].id));
+  return skippedId;
+}
+
+export async function isMatch(userId1: number, userId2: number): Promise<boolean> {
+  const [u1, u2] = userId1 < userId2 ? [userId1, userId2] : [userId2, userId1];
+  const rows = await db
+    .select()
+    .from(matches)
+    .where(and(eq(matches.user1Id, u1), eq(matches.user2Id, u2)))
+    .limit(1);
+  return rows.length > 0;
+}
+
+// ─── Favorites ────────────────────────────────────────────────────────────────
+
+export async function addFavorite(userId: number, favId: number): Promise<void> {
+  await db
+    .insert(favorites)
+    .values({ userId, favoriteUserId: favId })
+    .onConflictDoNothing();
+}
+
+export async function getFavorites(userId: number): Promise<User[]> {
+  const favRows = await db
+    .select({ favoriteUserId: favorites.favoriteUserId })
+    .from(favorites)
+    .where(eq(favorites.userId, userId));
+  if (favRows.length === 0) return [];
+  const ids = favRows.map((r) => r.favoriteUserId);
+  return db.select().from(users).where(inArray(users.id, ids));
+}
+
+// ─── Block / Report ───────────────────────────────────────────────────────────
+
+export async function blockUser(blockerId: number, blockedId: number): Promise<void> {
+  await db
+    .insert(blocks)
+    .values({ blockerId, blockedId })
+    .onConflictDoNothing();
+}
+
+export async function reportUser(
+  reporterId: number,
+  reportedId: number,
+  category: string,
+  description?: string
+): Promise<void> {
+  await db.insert(reports).values({
+    reporterId,
+    reportedId,
+    category: category as "spam" | "fake_profile" | "harassment" | "inappropriate_content" | "scam" | "other",
+    description,
+  });
+}
+
+// ─── Nearby ───────────────────────────────────────────────────────────────────
+
+export function haversineDistance(
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number
+): number {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export async function getNearbyUsers(
+  currentUser: User,
+  radiusKm: number
+): Promise<Array<User & { distanceKm: number }>> {
+  if (!currentUser.latitude || !currentUser.longitude) return [];
+  const myLat = parseFloat(currentUser.latitude);
+  const myLon = parseFloat(currentUser.longitude);
+
+  const excluded = await getBlockedIds(currentUser.id);
+  excluded.push(...(await getBlockedByIds(currentUser.id)));
+
+  const conditions = [
+    eq(users.registrationFinished, true),
+    eq(users.isBanned, false),
+    eq(users.isHidden, false),
+    ne(users.id, currentUser.id),
+  ];
+  if (excluded.length > 0) conditions.push(notInArray(users.id, excluded));
+
+  const candidates = await db.select().from(users).where(and(...conditions));
+
+  return candidates
+    .filter((u) => {
+      if (!u.latitude || !u.longitude) return false;
+      const d = haversineDistance(
+        myLat,
+        myLon,
+        parseFloat(u.latitude),
+        parseFloat(u.longitude)
+      );
+      return d <= radiusKm;
+    })
+    .map((u) => ({
+      ...u,
+      distanceKm: haversineDistance(
+        myLat,
+        myLon,
+        parseFloat(u.latitude!),
+        parseFloat(u.longitude!)
+      ),
+    }))
+    .sort((a, b) => a.distanceKm - b.distanceKm)
+    .slice(0, 20);
+}
+
+// ─── Meetups ──────────────────────────────────────────────────────────────────
+
+export async function createMeetup(data: typeof meetups.$inferInsert) {
+  const rows = await db.insert(meetups).values(data).returning();
+  return rows[0];
+}
+
+export async function getMeetupsInCity(city: string) {
+  const now = new Date();
+  return db
+    .select()
+    .from(meetups)
+    .where(and(eq(meetups.city, city), sql`${meetups.expiresAt} > ${now}`))
+    .orderBy(asc(meetups.meetTime))
+    .limit(10);
+}
+
+export async function joinMeetup(meetupId: number, userId: number): Promise<void> {
+  await db
+    .insert(meetupParticipants)
+    .values({ meetupId, userId })
+    .onConflictDoNothing();
+}
+
+export async function getMeetupParticipantCount(meetupId: number): Promise<number> {
+  const rows = await db
+    .select({ count: sql<number>`count(*)` })
+    .from(meetupParticipants)
+    .where(eq(meetupParticipants.meetupId, meetupId));
+  return Number(rows[0]?.count ?? 0);
+}
+
+// ─── Notifications ────────────────────────────────────────────────────────────
+
+export async function createNotification(
+  userId: number,
+  type: string,
+  message: string
+) {
+  await db.insert(notifications).values({ userId, type, message });
+}
+
+// ─── Admin ────────────────────────────────────────────────────────────────────
+
+export async function banUser(userId: number, adminId: number, reason: string) {
+  await db
+    .update(users)
+    .set({ isBanned: true, updatedAt: new Date() })
+    .where(eq(users.id, userId));
+  await db
+    .insert(adminLogs)
+    .values({ adminId, action: "ban", targetUserId: userId, details: reason });
+}
+
+export async function shadowBanUser(userId: number, adminId: number) {
+  await db
+    .update(users)
+    .set({ isShadowBanned: true, updatedAt: new Date() })
+    .where(eq(users.id, userId));
+  await db
+    .insert(adminLogs)
+    .values({ adminId, action: "shadow_ban", targetUserId: userId });
+}
+
+export async function unbanUser(userId: number, adminId: number) {
+  await db
+    .update(users)
+    .set({ isBanned: false, isShadowBanned: false, updatedAt: new Date() })
+    .where(eq(users.id, userId));
+  await db
+    .insert(adminLogs)
+    .values({ adminId, action: "unban", targetUserId: userId });
+}
+
+export async function getPendingReports() {
+  return db.select().from(reports).where(eq(reports.reviewed, false)).limit(20);
+}
+
+export async function getUserCount() {
+  const rows = await db
+    .select({ count: sql<number>`count(*)` })
+    .from(users)
+    .where(eq(users.registrationFinished, true));
+  return Number(rows[0]?.count ?? 0);
+}
+
+export async function getMatchCount() {
+  const rows = await db.select({ count: sql<number>`count(*)` }).from(matches);
+  return Number(rows[0]?.count ?? 0);
+}
+
+export {
+  db,
+  users,
+  likes,
+  skips,
+  matches,
+  favorites,
+  blocks,
+  reports,
+  meetups,
+  meetupParticipants,
+  notifications,
+  adminLogs,
+};

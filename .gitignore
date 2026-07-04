@@ -1,0 +1,26 @@
+# Dependencies - NEVER push this
+node_modules/
+.next/
+.vercel/
+
+# Environment variables - NEVER push this
+.env
+.env.local
+.env.production
+
+# Build output
+dist/
+build/
+out/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*
+
+# Database
+*.sqlite
+*.db
