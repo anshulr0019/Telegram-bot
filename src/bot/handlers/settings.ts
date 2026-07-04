@@ -78,14 +78,14 @@ export function registerSettingsHandlers(bot: Bot<BotContext>) {
     const user = await findUserByTelegramId(ctx.from.id);
     if (!user) return;
     const val = ctx.match[1];
-if (val === "any") {
-  await updateUser(user.id, { filterGender: null as unknown as "male" | "female" | "non_binary" | "gay" | "lesbian" | "couple" });
-} else {
-  await updateUser(user.id, {
-    filterGender: val as "male" | "female" | "non_binary" | "gay" | "lesbian" | "couple",
-  });
-}
-    await ctx.reply(`✅ Gender filter set to: <b>${val}</b>`, {
+    
+    if (val === "any") {
+      await updateUser(user.id, { filterGender: null });
+    } else {
+      await updateUser(user.id, { filterGender: val as any });
+    }
+    
+    await ctx.reply(`✅ Gender filter set to: <b>${val === "any" ? "Any" : val}</b>`, {
       parse_mode: "HTML",
       reply_markup: filtersKeyboard(),
     });

@@ -1,4 +1,4 @@
-import { Bot } from "grammy";
+import { Bot, InlineKeyboard } from "grammy";
 import type { BotContext } from "../types";
 import {
   findUserByTelegramId,
@@ -39,26 +39,115 @@ export function registerCommands(bot: Bot<BotContext>) {
     }
 
     await ctx.reply(
-      "👋 <b>Welcome to LinkUp!</b>\n\nIndia's coolest social meetup bot. 🇮🇳\n\nLet's create your profile!",
+      "👋 <b>Welcome to DateBuddy!</b>\n\nIndia's coolest social meetup bot. 🇮🇳\n\nLet's create your profile!",
       { parse_mode: "HTML" }
     );
     await ctx.conversation.enter("registration");
   });
 
-  // ─── /myprofile ─────────────────────────────────────────────────────────────
+  // ─── Verification Selfie Handler ─────────────────────────────────────────────
+  bot.on("message:photo", async (ctx, next) => {
+    if (ctx.session.step !== "verify_selfie") return next();
+
+    const user = await findUserByTelegramId(ctx.from.id);
+    if (!user) return next();
+
+    const fileId = ctx.message.photo.at(-1)!.file_id;
+    await updateUser(user.id, {
+      selfieFileId: fileId,
+      verificationStatus: "pending",
+    });
+    ctx.session.step = undefined;
+
+    const adminMsg =
+      `📸 <b>New Verification Request</b>\n\n` +
+      `👤 Name: ${user.name}\n` +
+      `🎂 Age: ${user.age}\n` +
+      `📍 City: ${user.city}\n` +
+      `🆔 ID: ${user.id}\n\n` +
+      `Approve or reject:`;
+
+    const adminKb = new InlineKeyboard()
+      .text("✅ Approve", `admin_approve:${user.id}`)
+      .text("❌ Reject", `admin_reject:${user.id}`);
+
+    for (const adminId of ADMIN_IDS) {
+      await ctx.api
+        .sendPhoto(adminId, fileId, {
+          caption: adminMsg,
+          parse_mode: "HTML",
+          reply_markup: adminKb,
+        })
+        .catch(() => {});
+    }
+
+    await ctx.reply(
+      "✅ Selfie submitted! Admins are reviewing it.\nYou will be notified shortly.",
+      { reply_markup: { remove_keyboard: true } }
+    );
+  });
+
+  // ─── Admin: Approve Verification ─────────────────────────────────────────────
+  bot.callbackQuery(/^admin_approve:(\d+)$/, async (ctx) => {
+    if (!ADMIN_IDS.includes(ctx.from.id)) return;
+    const userId = parseInt(ctx.match[1]);
+    await updateUser(userId, {
+      photoVerified: true,
+      verificationStatus: "approved",
+    });
+    const target = await findUserById(userId);
+    if (target) {
+      await ctx.api
+        .sendMessage(
+          target.telegramId,
+          "✅ <b>Profile Verified!</b>\n\nYour selfie has been approved.\nYou now have a verified badge! ✅",
+          { parse_mode: "HTML" }
+        )
+        .catch(() => {});
+    }
+    await ctx.answerCallbackQuery("✅ Approved");
+    await ctx.reply(`✅ User ${userId} verified.`);
+  });
+
+  // ─── Admin: Reject Verification ──────────────────────────────────────────────
+  bot.callbackQuery(/^admin_reject:(\d+)$/, async (ctx) => {
+    if (!ADMIN_IDS.includes(ctx.from.id)) return;
+    const userId = parseInt(ctx.match[1]);
+    await updateUser(userId, { verificationStatus: "rejected" });
+    const target = await findUserById(userId);
+    if (target) {
+      await ctx.api
+        .sendMessage(
+          target.telegramId,
+          "❌ <b>Verification Rejected</b>\n\nYour selfie was not approved.\nPlease try again with a clearer photo.",
+          { parse_mode: "HTML" }
+        )
+        .catch(() => {});
+    }
+    await ctx.answerCallbackQuery("❌ Rejected");
+    await ctx.reply(`❌ User ${userId} rejected.`);
+  });
+
+  // ─── /myprofile ──────────────────────────────────────────────────────────────
   bot.command(["myprofile", "profile", "me"], async (ctx) => {
     const user = await findUserByTelegramId(ctx.from!.id);
     if (!user) return ctx.reply("❌ Not registered. Use /start");
-    if (!user.registrationFinished) return ctx.conversation.enter("registration");
+    if (!user.registrationFinished)
+      return ctx.conversation.enter("registration");
 
-    const photos = (user.photos as { fileId: string; isPrimary: boolean }[]) ?? [];
+    const photos =
+      (user.photos as { fileId: string; isPrimary: boolean }[]) ?? [];
     const caption = profileCard(user, true);
     const kb = myProfileKeyboard();
 
     if (photos.length > 0) {
       const primaryPhoto = getPrimaryPhoto(photos);
       if (primaryPhoto) {
-        await ctx.replyWithPhoto(primaryPhoto, { caption, parse_mode: "HTML", reply_markup: kb });
+        await ctx.replyWithPhoto(primaryPhoto, {
+          caption,
+          parse_mode: "HTML",
+          reply_markup: kb,
+        });
       } else {
         await ctx.reply(caption, { parse_mode: "HTML", reply_markup: kb });
       }
@@ -69,9 +158,7 @@ export function registerCommands(bot: Bot<BotContext>) {
 
   // ─── /find ───────────────────────────────────────────────────────────────────
   bot.command("find", async (ctx) => {
-    // Delegate to the find handler
     await ctx.reply("🔍 Searching...");
-    // Trigger via text handler
     ctx.session.step = "find";
   });
 
@@ -88,12 +175,12 @@ export function registerCommands(bot: Bot<BotContext>) {
   // ─── /help ───────────────────────────────────────────────────────────────────
   bot.command("help", async (ctx) => {
     await ctx.reply(
-      `❓ <b>LinkUp Help</b>\n\n` +
+      `❓ <b>DateBuddy Help</b>\n\n` +
         `<b>Commands:</b>\n` +
         `/start - Register / Main Menu\n` +
         `/find - Find matches\n` +
-        `/myprofile - View & edit profile\n` +
-        `/meetups - Browse & create meetups\n` +
+        `/myprofile - View and edit profile\n` +
+        `/meetups - Browse and create meetups\n` +
         `/settings - Filters, location, status\n` +
         `/favorites - Your favorite profiles\n` +
         `/nearby - Find nearby users\n` +
@@ -137,7 +224,6 @@ export function registerCommands(bot: Bot<BotContext>) {
     }
     let msg = `📍 <b>Nearby Users (${radius} km)</b>\n\n`;
     for (const u of nearby.slice(0, 5)) {
-      const photos = (u.photos as { fileId: string }[]) ?? [];
       msg += `👤 <b>${u.name}</b>, ${u.age} — ${u.distanceKm.toFixed(1)} km\n`;
       msg += `📍 ${u.city} | 💼 ${u.occupation ?? "–"}\n\n`;
     }
@@ -150,7 +236,11 @@ export function registerCommands(bot: Bot<BotContext>) {
     if (!user) return ctx.reply("❌ Not registered.");
     const { getFavorites } = await import("../db");
     const favs = await getFavorites(user.id);
-    if (favs.length === 0) return ctx.reply("⭐ No favorites yet. Like someone's profile to add them!");
+    if (favs.length === 0) {
+      return ctx.reply(
+        "⭐ No favorites yet. Like someone's profile to add them!"
+      );
+    }
     let msg = `⭐ <b>Your Favorites (${favs.length})</b>\n\n`;
     for (const f of favs) {
       msg += `👤 <b>${f.name}</b>, ${f.age} — ${f.city}\n`;
@@ -160,44 +250,54 @@ export function registerCommands(bot: Bot<BotContext>) {
 
   // ─── /admin ──────────────────────────────────────────────────────────────────
   bot.command("admin", async (ctx) => {
-    if (!ADMIN_IDS.includes(ctx.from!.id)) return ctx.reply("❌ Access denied.");
+    if (!ADMIN_IDS.includes(ctx.from!.id))
+      return ctx.reply("❌ Access denied.");
     await ctx.reply("🛡️ <b>Admin Panel</b>", {
       parse_mode: "HTML",
       reply_markup: adminPanelKeyboard(),
     });
   });
 
-  // ─── Admin: /approve_ID and /reject_ID ───────────────────────────────────────
+  // ─── Admin: /approve_ID ──────────────────────────────────────────────────────
   bot.hears(/^\/approve_(\d+)$/, async (ctx) => {
     if (!ADMIN_IDS.includes(ctx.from!.id)) return;
     const userId = parseInt(ctx.match[1]);
-    await updateUser(userId, { photoVerified: true, verificationStatus: "approved" });
+    await updateUser(userId, {
+      photoVerified: true,
+      verificationStatus: "approved",
+    });
     const target = await findUserById(userId);
     if (target) {
-      await ctx.api.sendMessage(
-        target.telegramId,
-        "✅ <b>Profile Verified!</b>\n\nYour selfie has been approved. You now have a verified badge! ✅",
-        { parse_mode: "HTML" }
-      );
+      await ctx.api
+        .sendMessage(
+          target.telegramId,
+          "✅ <b>Profile Verified!</b>\n\nYour selfie has been approved.\nYou now have a verified badge! ✅",
+          { parse_mode: "HTML" }
+        )
+        .catch(() => {});
     }
     await ctx.reply(`✅ User ${userId} verified.`);
   });
 
+  // ─── Admin: /reject_ID ───────────────────────────────────────────────────────
   bot.hears(/^\/reject_(\d+)$/, async (ctx) => {
     if (!ADMIN_IDS.includes(ctx.from!.id)) return;
     const userId = parseInt(ctx.match[1]);
     await updateUser(userId, { verificationStatus: "rejected" });
     const target = await findUserById(userId);
     if (target) {
-      await ctx.api.sendMessage(
-        target.telegramId,
-        "❌ <b>Verification Rejected</b>\n\nYour selfie was not approved. Please try again with a clearer photo.",
-        { parse_mode: "HTML" }
-      );
+      await ctx.api
+        .sendMessage(
+          target.telegramId,
+          "❌ <b>Verification Rejected</b>\n\nYour selfie was not approved.\nPlease try again with a clearer photo.",
+          { parse_mode: "HTML" }
+        )
+        .catch(() => {});
     }
     await ctx.reply(`❌ User ${userId} rejected.`);
   });
 
+  // ─── Admin: /ban_ID ──────────────────────────────────────────────────────────
   bot.hears(/^\/ban_(\d+)(?:\s+(.+))?$/, async (ctx) => {
     if (!ADMIN_IDS.includes(ctx.from!.id)) return;
     const userId = parseInt(ctx.match[1]);
@@ -205,14 +305,17 @@ export function registerCommands(bot: Bot<BotContext>) {
     const target = await findUserById(userId);
     if (!target) return ctx.reply("❌ User not found.");
     await banUser(userId, ctx.from!.id, reason);
-    await ctx.api.sendMessage(
-      target.telegramId,
-      "🚫 <b>Account Banned</b>\n\nYour account has been banned for violating our community guidelines.",
-      { parse_mode: "HTML" }
-    ).catch(() => {});
+    await ctx.api
+      .sendMessage(
+        target.telegramId,
+        "🚫 <b>Account Banned</b>\n\nYour account has been banned for violating our community guidelines.",
+        { parse_mode: "HTML" }
+      )
+      .catch(() => {});
     await ctx.reply(`✅ User ${userId} banned.`);
   });
 
+  // ─── Admin: /unban_ID ────────────────────────────────────────────────────────
   bot.hears(/^\/unban_(\d+)$/, async (ctx) => {
     if (!ADMIN_IDS.includes(ctx.from!.id)) return;
     const userId = parseInt(ctx.match[1]);

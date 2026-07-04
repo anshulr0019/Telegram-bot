@@ -2,6 +2,16 @@ import { InlineKeyboard, Keyboard } from "grammy";
 import { INTERESTS, MEETUP_TYPES, REPORT_CATEGORIES, DISTANCE_OPTIONS } from "./constants";
 
 // ─── Main Menu ────────────────────────────────────────────────────────────────
+
+export function profileActionReplyKeyboard() {
+  return new Keyboard()
+    .text("❤️ Like").text("⭐ Super Like").text("❌ Skip").row()
+    .text("💾 Favorite").text("🚫 Block").text("🚩 Report").row()
+    .text("🏠 Main Menu")
+    .resized()
+    .persistent();
+}
+
 export function mainMenuKeyboard() {
   return new Keyboard()
     .text("🔍 Find")

@@ -13,6 +13,7 @@ export interface SessionData {
   };
   editField?: string;
   pendingAction?: string;
+  currentCandidateId?: number; // ← ADD THIS
 }
 
 export type BotContext = Context & SessionFlavor<SessionData> & ConversationFlavor<Context>;

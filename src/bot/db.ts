@@ -151,26 +151,21 @@ export async function findCandidate(
     longitude,
   } = currentUser;
 
-  // Get already seen IDs
-  const likedIds = await db
-    .select({ id: likes.toUserId })
-    .from(likes)
-    .where(eq(likes.fromUserId, id));
+  // Get already liked/blocked IDs (permanent)
+  const likedIds = await db.select({ id: likes.toUserId }).from(likes).where(eq(likes.fromUserId, id));
+  const blockedIds = await db.select({ id: blocks.blockedId }).from(blocks).where(eq(blocks.blockerId, id));
 
-  const skippedIds = await db
+  // Get skips from LAST 24 HOURS ONLY
+  const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const recentSkips = await db
     .select({ id: skips.toUserId })
     .from(skips)
-    .where(eq(skips.fromUserId, id));
-
-  const blockedIds = await db
-    .select({ id: blocks.blockedId })
-    .from(blocks)
-    .where(eq(blocks.blockerId, id));
+    .where(and(eq(skips.fromUserId, id), gte(skips.createdAt, twentyFourHoursAgo)));
 
   const excludeIds = [
     id,
     ...likedIds.map((l) => l.id),
-    ...skippedIds.map((s) => s.id),
+    ...recentSkips.map((s) => s.id),
     ...blockedIds.map((b) => b.id),
   ];
 
@@ -186,7 +181,6 @@ export async function findCandidate(
 
   const genderFilter = buildGenderFilter(lookingFor ?? "both");
 
-  // Base conditions (no city filter yet)
   const baseConditions: any[] = [
     eq(users.registrationFinished, true),
     eq(users.isBanned, false),
@@ -196,54 +190,29 @@ export async function findCandidate(
     lte(users.age, filterMaxAge ?? 80),
   ];
 
-  // Only add notInArray if excludeIds has items
-  if (excludeIds.length > 0) {
-    baseConditions.push(not(inArray(users.id, excludeIds)));
-  }
-
+  if (excludeIds.length > 0) baseConditions.push(not(inArray(users.id, excludeIds)));
   if (genderFilter) baseConditions.push(genderFilter);
   if (filterVerifiedOnly) baseConditions.push(eq(users.photoVerified, true));
   if (filterOnlineOnly) baseConditions.push(eq(users.status, "online"));
 
-  // ── STEP 1: Try same city first ──────────────────────────────────
-  let candidates = await db
-    .select()
-    .from(users)
-    .where(and(...baseConditions, eq(users.city, city)))
-    .limit(20);
-
+  // STEP 1: Same city
+  let candidates = await db.select().from(users).where(and(...baseConditions, eq(users.city, city))).limit(20);
   let isFromOtherCity = false;
 
-  // ── STEP 2: If no one in city → show all India ───────────────────
+  // STEP 2: All India if empty
   if (candidates.length === 0) {
     isFromOtherCity = true;
-    candidates = await db
-      .select()
-      .from(users)
-      .where(and(...baseConditions))
-      .limit(20);
+    candidates = await db.select().from(users).where(and(...baseConditions)).limit(20);
   }
 
-  if (candidates.length === 0) {
-    return { user: null, isFromOtherCity: false };
-  }
+  if (candidates.length === 0) return { user: null, isFromOtherCity: false };
 
   // Sort by distance if GPS available
   if (latitude && longitude) {
     candidates.sort((a, b) => {
       if (!a.latitude || !a.longitude || !b.latitude || !b.longitude) return 0;
-      const distA = haversineDistance(
-        parseFloat(latitude),
-        parseFloat(longitude),
-        parseFloat(a.latitude),
-        parseFloat(a.longitude)
-      );
-      const distB = haversineDistance(
-        parseFloat(latitude),
-        parseFloat(longitude),
-        parseFloat(b.latitude),
-        parseFloat(b.longitude)
-      );
+      const distA = haversineDistance(parseFloat(latitude), parseFloat(longitude), parseFloat(a.latitude), parseFloat(a.longitude));
+      const distB = haversineDistance(parseFloat(latitude), parseFloat(longitude), parseFloat(b.latitude), parseFloat(b.longitude));
       return distA - distB;
     });
   }
