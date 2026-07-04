@@ -70,8 +70,9 @@ export function registerFindHandlers(bot: Bot<BotContext>) {
     if (currentUser.isBanned)
       return ctx.reply("🚫 Your account has been banned.");
 
-    const candidate = await findCandidate(currentUser);
-    if (!candidate) {
+    const result = await findCandidate(currentUser);
+
+    if (!result.user) {
       await ctx.reply(
         "😕 <b>No one found!</b>\n\nTry:\n• Changing your filters (⚙️ Settings)\n• Expanding your distance range\n• Checking back later 🌍",
         {
@@ -82,7 +83,15 @@ export function registerFindHandlers(bot: Bot<BotContext>) {
       return;
     }
 
-    await showCandidate(ctx, currentUser, candidate);
+    // Show message if showing from other city
+    if (result.isFromOtherCity) {
+      await ctx.reply(
+        "📍 No one found in your city right now.\n🌍 Showing people from other cities in India...",
+        { parse_mode: "HTML" }
+      );
+    }
+
+    await showCandidate(ctx, currentUser, result.user);
   }
 
   // ─── Like ─────────────────────────────────────────────────────────────────

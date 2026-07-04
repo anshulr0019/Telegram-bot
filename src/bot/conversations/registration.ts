@@ -38,20 +38,56 @@ export async function registration(
   }
 
   // ── Step 3: Gender ────────────────────────────────────────────────────────
-  await ctx.reply("⚧ What is your <b>gender</b>?", {
+  const genderKb = new Keyboard()
+    .text("👨 Male").text("👩 Female").row()
+    .text("🏳️‍🌈 Gay").text("🏳️‍🌈 Lesbian").row()
+    .text("👫 Couple").text("⚧ Non-Binary").row()
+    .oneTime().resized();
+
+  await ctx.reply("⚧ What is your <b>gender / identity</b>?", {
     parse_mode: "HTML",
-    reply_markup: genderKeyboard(),
+    reply_markup: genderKb,
   });
-  let gender: "male" | "female" | "other" = "other";
+
+  let gender: "male" | "female" | "non_binary" | "gay" | "lesbian" | "couple" = "male";
   while (true) {
     const gc = await conversation.waitFor("message:text");
     const t = gc.message.text.toLowerCase().replace(/[^a-z]/g, "");
-    if (t === "male") { gender = "male"; break; }
-    else if (t === "female") { gender = "female"; break; }
-    else if (t === "other") { gender = "other"; break; }
-    else await ctx.reply("❌ Please choose Male, Female, or Other:", { reply_markup: genderKeyboard() });
+    if (t.includes("male") && !t.includes("female") && !t.includes("non")) { 
+      gender = "male"; break; 
+    }
+    else if (t.includes("female")) { gender = "female"; break; }
+    else if (t.includes("gay")) { gender = "gay"; break; }
+    else if (t.includes("lesbian")) { gender = "lesbian"; break; }
+    else if (t.includes("couple")) { gender = "couple"; break; }
+    else if (t.includes("non") || t.includes("binary")) { gender = "non_binary"; break; }
+    else await ctx.reply("❌ Please choose from the options:", { reply_markup: genderKb });
   }
 
+  // ── Step 3b: Looking For ──────────────────────────────────────────────────
+  const lookingForKb = new Keyboard()
+    .text("👨 Male").text("👩 Female").row()
+    .text("💑 Both").text("🏳️‍🌈 Gay").row()
+    .text("🏳️‍🌈 Lesbian").text("👫 Couple").row()
+    .oneTime().resized();
+
+  await ctx.reply(
+    "💝 What are you <b>looking for</b>?",
+    { parse_mode: "HTML", reply_markup: lookingForKb }
+  );
+
+  let lookingFor: "male" | "female" | "both" | "gay" | "lesbian" | "couple" = "both";
+  while (true) {
+    const lc = await conversation.waitFor("message:text");
+    const t = lc.message.text.toLowerCase().replace(/[^a-z]/g, "");
+    if (t.includes("male") && !t.includes("female")) { lookingFor = "male"; break; }
+    else if (t.includes("female") && !t.includes("male")) { lookingFor = "female"; break; }
+    else if (t.includes("both")) { lookingFor = "both"; break; }
+    else if (t.includes("gay")) { lookingFor = "gay"; break; }
+    else if (t.includes("lesbian")) { lookingFor = "lesbian"; break; }
+    else if (t.includes("couple")) { lookingFor = "couple"; break; }
+    else await ctx.reply("❌ Please choose from the options:", { reply_markup: lookingForKb });
+  }
   // ── Step 4: State ─────────────────────────────────────────────────────────
   const stateKb = new Keyboard();
   INDIAN_STATES.forEach((s, i) => {

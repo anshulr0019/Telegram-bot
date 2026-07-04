@@ -3,7 +3,7 @@
  * All queries go through Drizzle ORM via the shared db client.
  */
 import { db } from "@/db";
-import { eq, and, or, ne, sql, notInArray, inArray, gte, lte, desc, asc } from "drizzle-orm";
+import { eq, and, or, ne, not, sql, notInArray, inArray, gte, lte, desc, asc } from "drizzle-orm";
 import {
   users,
   likes,
@@ -137,70 +137,119 @@ export async function getBlockedByIds(userId: number): Promise<number[]> {
 }
 
 export async function findCandidate(
-  currentUser: User,
-  extraExclude: number[] = []
-): Promise<User | undefined> {
-  const likedIds = await getLikedIds(currentUser.id);
-  const skippedIds = await getSkippedIds(currentUser.id);
-  const blockedIds = await getBlockedIds(currentUser.id);
-  const blockedByIds = await getBlockedByIds(currentUser.id);
+  currentUser: any
+): Promise<{ user: User | null; isFromOtherCity: boolean }> {
+  const {
+    id,
+    city,
+    lookingFor,
+    filterMinAge,
+    filterMaxAge,
+    filterVerifiedOnly,
+    filterOnlineOnly,
+    latitude,
+    longitude,
+  } = currentUser;
+
+  // Get already seen IDs
+  const likedIds = await db
+    .select({ id: likes.toUserId })
+    .from(likes)
+    .where(eq(likes.fromUserId, id));
+
+  const skippedIds = await db
+    .select({ id: skips.toUserId })
+    .from(skips)
+    .where(eq(skips.fromUserId, id));
+
+  const blockedIds = await db
+    .select({ id: blocks.blockedId })
+    .from(blocks)
+    .where(eq(blocks.blockerId, id));
 
   const excludeIds = [
-    currentUser.id,
-    ...likedIds,
-    ...skippedIds,
-    ...blockedIds,
-    ...blockedByIds,
-    ...extraExclude,
+    id,
+    ...likedIds.map((l) => l.id),
+    ...skippedIds.map((s) => s.id),
+    ...blockedIds.map((b) => b.id),
   ];
 
-  const minAge = currentUser.filterMinAge ?? 18;
-  const maxAge = currentUser.filterMaxAge ?? 50;
+  // Build gender filter based on lookingFor
+  function buildGenderFilter(lf: string) {
+    if (lf === "male") return eq(users.gender, "male");
+    if (lf === "female") return eq(users.gender, "female");
+    if (lf === "gay") return eq(users.gender, "gay");
+    if (lf === "lesbian") return eq(users.gender, "lesbian");
+    if (lf === "couple") return eq(users.gender, "couple");
+    return undefined; // "both" = no gender filter
+  }
 
-  const conditions = [
+  const genderFilter = buildGenderFilter(lookingFor ?? "both");
+
+  // Base conditions (no city filter yet)
+  const baseConditions: any[] = [
     eq(users.registrationFinished, true),
     eq(users.isBanned, false),
     eq(users.isShadowBanned, false),
     eq(users.isHidden, false),
-    gte(users.age, minAge),
-    lte(users.age, maxAge),
-    notInArray(users.id, excludeIds.length > 0 ? excludeIds : [-1]),
+    gte(users.age, filterMinAge ?? 18),
+    lte(users.age, filterMaxAge ?? 80),
   ];
 
-  // Gender filter
-  if (currentUser.filterGender) {
-    conditions.push(eq(users.gender, currentUser.filterGender));
-  } else {
-    // Default opposite gender
-    const opposite = currentUser.gender === "male" ? "female" : "male";
-    conditions.push(eq(users.gender, opposite as "male" | "female" | "other"));
+  // Only add notInArray if excludeIds has items
+  if (excludeIds.length > 0) {
+    baseConditions.push(not(inArray(users.id, excludeIds)));
   }
 
-  // City filter if no GPS
-  if (currentUser.city && !currentUser.latitude) {
-    conditions.push(eq(users.city, currentUser.city));
-  }
+  if (genderFilter) baseConditions.push(genderFilter);
+  if (filterVerifiedOnly) baseConditions.push(eq(users.photoVerified, true));
+  if (filterOnlineOnly) baseConditions.push(eq(users.status, "online"));
 
-  // Verified only
-  if (currentUser.filterVerifiedOnly) {
-    conditions.push(eq(users.photoVerified, true));
-  }
-
-  // Online only
-  if (currentUser.filterOnlineOnly) {
-    conditions.push(eq(users.status, "online"));
-  }
-
-  const rows = await db
+  // ── STEP 1: Try same city first ──────────────────────────────────
+  let candidates = await db
     .select()
     .from(users)
-    .where(and(...conditions))
-    .orderBy(desc(users.lastSeen))
-    .limit(1);
+    .where(and(...baseConditions, eq(users.city, city)))
+    .limit(20);
 
-  return rows[0];
+  let isFromOtherCity = false;
+
+  // ── STEP 2: If no one in city → show all India ───────────────────
+  if (candidates.length === 0) {
+    isFromOtherCity = true;
+    candidates = await db
+      .select()
+      .from(users)
+      .where(and(...baseConditions))
+      .limit(20);
+  }
+
+  if (candidates.length === 0) {
+    return { user: null, isFromOtherCity: false };
+  }
+
+  // Sort by distance if GPS available
+  if (latitude && longitude) {
+    candidates.sort((a, b) => {
+      if (!a.latitude || !a.longitude || !b.latitude || !b.longitude) return 0;
+      const distA = haversineDistance(
+        parseFloat(latitude),
+        parseFloat(longitude),
+        parseFloat(a.latitude),
+        parseFloat(a.longitude)
+      );
+      const distB = haversineDistance(
+        parseFloat(latitude),
+        parseFloat(longitude),
+        parseFloat(b.latitude),
+        parseFloat(b.longitude)
+      );
+      return distA - distB;
+    });
+  }
+
+  return { user: candidates[0] ?? null, isFromOtherCity };
 }
-
 export async function addLike(
   fromId: number,
   toId: number,

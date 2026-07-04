@@ -14,7 +14,23 @@ import {
 } from "drizzle-orm/pg-core";
 
 // ─── Enums ────────────────────────────────────────────────────────────────────
-export const genderEnum = pgEnum("gender", ["male", "female", "other"]);
+export const genderEnum = pgEnum("gender", [
+  "male",
+  "female", 
+  "non_binary",
+  "gay",
+  "lesbian",
+  "couple"
+]);
+
+export const lookingForEnum = pgEnum("looking_for", [
+  "male",
+  "female",
+  "both",
+  "gay",
+  "lesbian",
+  "couple"
+]);
 export const userStatusEnum = pgEnum("user_status", [
   "online",
   "offline",
@@ -106,7 +122,7 @@ export const users = pgTable(
     filterMinAge: integer("filter_min_age").default(18),
     filterMaxAge: integer("filter_max_age").default(50),
     filterGender: genderEnum("filter_gender"),
-    filterDistance: integer("filter_distance").default(50),
+    lookingFor: lookingForEnum("looking_for"),    filterDistance: integer("filter_distance").default(50),
     filterVerifiedOnly: boolean("filter_verified_only").default(false),
     filterOnlineOnly: boolean("filter_online_only").default(false),
     // Session state for conversations
