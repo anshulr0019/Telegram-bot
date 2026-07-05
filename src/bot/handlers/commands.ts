@@ -5,7 +5,6 @@ import {
   updateUserStatus,
   getUserCount,
   getMatchCount,
-  getPendingReports,
   banUser,
   unbanUser,
   shadowBanUser,
@@ -45,87 +44,107 @@ export function registerCommands(bot: Bot<BotContext>) {
     await ctx.conversation.enter("registration");
   });
 
-  // ─── Verification Selfie Handler ─────────────────────────────────────────────
+  // ─── Photo handler for mid-flow steps (adding_photo, add_voice, add_video) ──
+  //
+  // NOTE: The old "verify_selfie" step handler has been REMOVED here.
+  //       Verification now goes exclusively through the `verifySelfie`
+  //       conversation (src/bot/conversations/verification.ts) which sends
+  //       admins an inline Approve/Reject keyboard.  This prevents duplicate
+  //       handling and ensures admins always get the interactive keyboard.
+  //
   bot.on("message:photo", async (ctx, next) => {
-    if (ctx.session.step !== "verify_selfie") return next();
+    const step = ctx.session.step;
+
+    // Only handle known non-verification steps; pass everything else along
+    if (step !== "adding_photo") return next();
 
     const user = await findUserByTelegramId(ctx.from.id);
     if (!user) return next();
 
+    const photos = (user.photos as { fileId: string; isPrimary: boolean; uploadedAt: string }[]) ?? [];
+    if (photos.length >= 4) {
+      await ctx.reply("❌ Maximum 4 photos allowed.");
+      return;
+    }
+
     const fileId = ctx.message.photo.at(-1)!.file_id;
-    await updateUser(user.id, {
-      selfieFileId: fileId,
-      verificationStatus: "pending",
-    });
+    photos.push({ fileId, isPrimary: photos.length === 0, uploadedAt: new Date().toISOString() });
+    await updateUser(user.id, { photos });
     ctx.session.step = undefined;
 
-    const adminMsg =
-      `📸 <b>New Verification Request</b>\n\n` +
-      `👤 Name: ${user.name}\n` +
-      `🎂 Age: ${user.age}\n` +
-      `📍 City: ${user.city}\n` +
-      `🆔 ID: ${user.id}\n\n` +
-      `Approve or reject:`;
-
-    const adminKb = new InlineKeyboard()
-      .text("✅ Approve", `admin_approve:${user.id}`)
-      .text("❌ Reject", `admin_reject:${user.id}`);
-
-    for (const adminId of ADMIN_IDS) {
-      await ctx.api
-        .sendPhoto(adminId, fileId, {
-          caption: adminMsg,
-          parse_mode: "HTML",
-          reply_markup: adminKb,
-        })
-        .catch(() => {});
-    }
-
-    await ctx.reply(
-      "✅ Selfie submitted! Admins are reviewing it.\nYou will be notified shortly.",
-      { reply_markup: { remove_keyboard: true } }
-    );
+    const { photoManageKeyboard } = await import("../keyboards");
+    await ctx.reply(`✅ Photo added! (${photos.length}/4)`, {
+      reply_markup: photoManageKeyboard(photos.length),
+    });
   });
 
-  // ─── Admin: Approve Verification ─────────────────────────────────────────────
+  // ─── Admin: Approve Verification (inline button from verifySelfie) ──────────
   bot.callbackQuery(/^admin_approve:(\d+)$/, async (ctx) => {
-    if (!ADMIN_IDS.includes(ctx.from.id)) return;
+    if (!ADMIN_IDS.includes(ctx.from.id)) {
+      return ctx.answerCallbackQuery("❌ Access denied.");
+    }
+    await ctx.answerCallbackQuery("✅ Approved!");
+
     const userId = parseInt(ctx.match[1]);
     await updateUser(userId, {
-      photoVerified: true,
+      photoVerified:      true,
       verificationStatus: "approved",
     });
+
     const target = await findUserById(userId);
     if (target) {
       await ctx.api
         .sendMessage(
           target.telegramId,
-          "✅ <b>Profile Verified!</b>\n\nYour selfie has been approved.\nYou now have a verified badge! ✅",
-          { parse_mode: "HTML" }
+          "✅ <b>Profile Verified!</b>\n\nCongratulations! Your selfie has been approved by our team.\n\nYou now have the ✅ verified badge on your profile — this increases your visibility and trust with other users! 🎉",
+          { parse_mode: "HTML", reply_markup: mainMenuKeyboard() }
         )
         .catch(() => {});
     }
-    await ctx.answerCallbackQuery("✅ Approved");
-    await ctx.reply(`✅ User ${userId} verified.`);
+
+    // Update the admin message to show it's been handled
+    try {
+      await ctx.editMessageCaption({
+        caption: (ctx.callbackQuery.message?.caption ?? "") +
+          `\n\n✅ <b>APPROVED</b> by @${ctx.from.username ?? ctx.from.id}`,
+        parse_mode: "HTML",
+      });
+    } catch {}
+
+    await ctx.reply(`✅ User ${userId} (${target?.name ?? "Unknown"}) has been verified.`);
   });
 
-  // ─── Admin: Reject Verification ──────────────────────────────────────────────
+  // ─── Admin: Reject Verification (inline button from verifySelfie) ───────────
   bot.callbackQuery(/^admin_reject:(\d+)$/, async (ctx) => {
-    if (!ADMIN_IDS.includes(ctx.from.id)) return;
+    if (!ADMIN_IDS.includes(ctx.from.id)) {
+      return ctx.answerCallbackQuery("❌ Access denied.");
+    }
+    await ctx.answerCallbackQuery("❌ Rejected");
+
     const userId = parseInt(ctx.match[1]);
     await updateUser(userId, { verificationStatus: "rejected" });
+
     const target = await findUserById(userId);
     if (target) {
       await ctx.api
         .sendMessage(
           target.telegramId,
-          "❌ <b>Verification Rejected</b>\n\nYour selfie was not approved.\nPlease try again with a clearer photo.",
+          "❌ <b>Verification Not Approved</b>\n\nUnfortunately your selfie was not accepted.\n\n<b>Common reasons:</b>\n• Face not clearly visible\n• Photo too dark or blurry\n• Peace sign not shown\n\nPlease try again with a better photo via ⚙️ Settings → ✅ Verification.",
           { parse_mode: "HTML" }
         )
         .catch(() => {});
     }
-    await ctx.answerCallbackQuery("❌ Rejected");
-    await ctx.reply(`❌ User ${userId} rejected.`);
+
+    // Update the admin message
+    try {
+      await ctx.editMessageCaption({
+        caption: (ctx.callbackQuery.message?.caption ?? "") +
+          `\n\n❌ <b>REJECTED</b> by @${ctx.from.username ?? ctx.from.id}`,
+        parse_mode: "HTML",
+      });
+    } catch {}
+
+    await ctx.reply(`❌ User ${userId} (${target?.name ?? "Unknown"}) verification rejected.`);
   });
 
   // ─── /myprofile ──────────────────────────────────────────────────────────────
@@ -135,22 +154,13 @@ export function registerCommands(bot: Bot<BotContext>) {
     if (!user.registrationFinished)
       return ctx.conversation.enter("registration");
 
-    const photos =
-      (user.photos as { fileId: string; isPrimary: boolean }[]) ?? [];
+    const photos  = (user.photos as { fileId: string; isPrimary: boolean }[]) ?? [];
     const caption = profileCard(user, true);
-    const kb = myProfileKeyboard();
+    const kb      = myProfileKeyboard();
 
-    if (photos.length > 0) {
-      const primaryPhoto = getPrimaryPhoto(photos);
-      if (primaryPhoto) {
-        await ctx.replyWithPhoto(primaryPhoto, {
-          caption,
-          parse_mode: "HTML",
-          reply_markup: kb,
-        });
-      } else {
-        await ctx.reply(caption, { parse_mode: "HTML", reply_markup: kb });
-      }
+    const primaryPhoto = getPrimaryPhoto(photos);
+    if (primaryPhoto) {
+      await ctx.replyWithPhoto(primaryPhoto, { caption, parse_mode: "HTML", reply_markup: kb });
     } else {
       await ctx.reply(caption, { parse_mode: "HTML", reply_markup: kb });
     }
@@ -189,7 +199,8 @@ export function registerCommands(bot: Bot<BotContext>) {
         `• Complete your profile to get more matches\n` +
         `• Add your location to find nearby users\n` +
         `• Use Super Like to stand out!\n` +
-        `• Verified profiles get more visibility ✅`,
+        `• Verified profiles get more visibility ✅\n` +
+        `• Skipped profiles reappear after 24h if they're active`,
       { parse_mode: "HTML" }
     );
   });
@@ -237,9 +248,7 @@ export function registerCommands(bot: Bot<BotContext>) {
     const { getFavorites } = await import("../db");
     const favs = await getFavorites(user.id);
     if (favs.length === 0) {
-      return ctx.reply(
-        "⭐ No favorites yet. Like someone's profile to add them!"
-      );
+      return ctx.reply("⭐ No favorites yet. Like someone's profile to add them!");
     }
     let msg = `⭐ <b>Your Favorites (${favs.length})</b>\n\n`;
     for (const f of favs) {
@@ -258,20 +267,17 @@ export function registerCommands(bot: Bot<BotContext>) {
     });
   });
 
-  // ─── Admin: /approve_ID ──────────────────────────────────────────────────────
+  // ─── Admin: /approve_ID (manual fallback) ────────────────────────────────────
   bot.hears(/^\/approve_(\d+)$/, async (ctx) => {
     if (!ADMIN_IDS.includes(ctx.from!.id)) return;
     const userId = parseInt(ctx.match[1]);
-    await updateUser(userId, {
-      photoVerified: true,
-      verificationStatus: "approved",
-    });
+    await updateUser(userId, { photoVerified: true, verificationStatus: "approved" });
     const target = await findUserById(userId);
     if (target) {
       await ctx.api
         .sendMessage(
           target.telegramId,
-          "✅ <b>Profile Verified!</b>\n\nYour selfie has been approved.\nYou now have a verified badge! ✅",
+          "✅ <b>Profile Verified!</b>\n\nYour selfie has been approved. You now have the ✅ verified badge!",
           { parse_mode: "HTML" }
         )
         .catch(() => {});
@@ -279,7 +285,7 @@ export function registerCommands(bot: Bot<BotContext>) {
     await ctx.reply(`✅ User ${userId} verified.`);
   });
 
-  // ─── Admin: /reject_ID ───────────────────────────────────────────────────────
+  // ─── Admin: /reject_ID (manual fallback) ─────────────────────────────────────
   bot.hears(/^\/reject_(\d+)$/, async (ctx) => {
     if (!ADMIN_IDS.includes(ctx.from!.id)) return;
     const userId = parseInt(ctx.match[1]);
@@ -289,7 +295,7 @@ export function registerCommands(bot: Bot<BotContext>) {
       await ctx.api
         .sendMessage(
           target.telegramId,
-          "❌ <b>Verification Rejected</b>\n\nYour selfie was not approved.\nPlease try again with a clearer photo.",
+          "❌ <b>Verification Rejected</b>\n\nYour selfie was not approved.\nPlease try again with a clearer photo via ⚙️ Settings → ✅ Verification.",
           { parse_mode: "HTML" }
         )
         .catch(() => {});

@@ -12,24 +12,44 @@ import {
   createNotification,
   isMatch,
   getFavorites,
+  reportUser,
 } from "../db";
 import {
   profileActionKeyboard,
   undoSkipKeyboard,
   mainMenuKeyboard,
   iceBreakerKeyboard,
+  quickActionReplyKeyboard,
 } from "../keyboards";
 import { profileCard, getPrimaryPhoto, distanceLabel, haversineDistance, ICE_BREAKERS } from "../utils";
 
-// Helper to show a candidate profile
-async function showCandidate(ctx: BotContext, currentUser: Awaited<ReturnType<typeof findUserByTelegramId>>, candidate: Awaited<ReturnType<typeof findUserById>>) {
+// ─── Show a candidate profile ─────────────────────────────────────────────────
+//
+// Design decision for UX request #4:
+//   The inline keyboard (Like / Super Like / Skip …) is attached directly to
+//   the profile message so it floats right above the text input bar — exactly
+//   where the emoji / attachment icons live.  This means the buttons appear
+//   in the chat bubble itself, always visible without scrolling.
+//
+//   Additionally we set a persistent reply keyboard with the same quick
+//   actions as text buttons.  This covers the "button left of emoji" row that
+//   the user described — in Telegram that area IS the reply-keyboard row.
+//
+async function showCandidate(
+  ctx: BotContext,
+  currentUser: Awaited<ReturnType<typeof findUserByTelegramId>>,
+  candidate: Awaited<ReturnType<typeof findUserById>>
+) {
   if (!candidate || !currentUser) return;
 
   const photos = (candidate.photos as { fileId: string; isPrimary: boolean }[]) ?? [];
   let caption = profileCard(candidate!);
 
   // Distance info if both have GPS
-  if (currentUser.latitude && currentUser.longitude && candidate.latitude && candidate.longitude) {
+  if (
+    currentUser.latitude && currentUser.longitude &&
+    candidate.latitude   && candidate.longitude
+  ) {
     const dist = haversineDistance(
       parseFloat(currentUser.latitude),
       parseFloat(currentUser.longitude),
@@ -39,17 +59,20 @@ async function showCandidate(ctx: BotContext, currentUser: Awaited<ReturnType<ty
     caption += `\n📍 ${distanceLabel(dist)}`;
   }
 
-  const kb = profileActionKeyboard(candidate.id);
+  // Inline keyboard attached to the profile message bubble
+  const inlineKb = profileActionKeyboard(candidate.id);
 
   const primaryPhoto = getPrimaryPhoto(photos);
+
+  // Send profile with inline buttons ON the message (shows just above input bar)
   if (primaryPhoto) {
     await ctx.replyWithPhoto(primaryPhoto, {
       caption,
       parse_mode: "HTML",
-      reply_markup: kb,
+      reply_markup: inlineKb,
     });
   } else {
-    await ctx.reply(caption, { parse_mode: "HTML", reply_markup: kb });
+    await ctx.reply(caption, { parse_mode: "HTML", reply_markup: inlineKb });
   }
 
   // Show voice intro if exists
@@ -74,7 +97,7 @@ export function registerFindHandlers(bot: Bot<BotContext>) {
 
     if (!result.user) {
       await ctx.reply(
-        "😕 <b>No one found!</b>\n\nTry:\n• Changing your filters (⚙️ Settings)\n• Expanding your distance range\n• Checking back later 🌍",
+        "😕 <b>No one found!</b>\n\nEveryone nearby has been active recently — check back in a bit!\n\n<i>Tip: Expand your distance or age filters in ⚙️ Settings.</i>",
         {
           parse_mode: "HTML",
           reply_markup: undoSkipKeyboard(),
@@ -83,10 +106,9 @@ export function registerFindHandlers(bot: Bot<BotContext>) {
       return;
     }
 
-    // Show message if showing from other city
     if (result.isFromOtherCity) {
       await ctx.reply(
-        "📍 No one found in your city right now.\n🌍 Showing people from other cities in India...",
+        "📍 No active users in your city right now.\n🌍 Showing people from other cities in India...",
         { parse_mode: "HTML" }
       );
     }
@@ -106,13 +128,8 @@ export function registerFindHandlers(bot: Bot<BotContext>) {
     if (!target) return;
 
     if (result.matched) {
-      // MATCH!
-      const myLink = me.username
-        ? `https://t.me/${me.username}`
-        : `tg://user?id=${me.telegramId}`;
-      const theirLink = target.username
-        ? `https://t.me/${target.username}`
-        : `tg://user?id=${target.telegramId}`;
+      const myLink    = me.username     ? `https://t.me/${me.username}`     : `tg://user?id=${me.telegramId}`;
+      const theirLink = target.username ? `https://t.me/${target.username}` : `tg://user?id=${target.telegramId}`;
 
       await ctx.reply(
         `🎉 <b>IT'S A MATCH!</b>\n\nYou and <b>${target.name}</b> liked each other!\n\n💬 Start chatting: ${theirLink}`,
@@ -127,21 +144,19 @@ export function registerFindHandlers(bot: Bot<BotContext>) {
         }
       );
 
-      // Notify the other person
       await ctx.api
         .sendMessage(
           target.telegramId,
           `🎉 <b>IT'S A MATCH!</b>\n\nYou and <b>${me.name}</b> liked each other!\n\n💬 Start chatting: ${myLink}`,
           {
-          parse_mode: "HTML",
-          reply_markup: new InlineKeyboard().url(`💬 Chat with ${me.name}`, myLink),
+            parse_mode: "HTML",
+            reply_markup: new InlineKeyboard().url(`💬 Chat with ${me.name}`, myLink),
           }
         )
         .catch(() => {});
 
       await createNotification(target.id, "match", `You matched with ${me.name}!`);
     } else {
-      // Just notify target they got liked
       await ctx.api
         .sendMessage(
           target.telegramId,
@@ -181,7 +196,6 @@ export function registerFindHandlers(bot: Bot<BotContext>) {
       );
     }
 
-    // Notify target about super like
     await ctx.api
       .sendMessage(
         target.telegramId,
@@ -197,6 +211,12 @@ export function registerFindHandlers(bot: Bot<BotContext>) {
   });
 
   // ─── Skip ─────────────────────────────────────────────────────────────────
+  //
+  // The skipped profile disappears from the feed for 24 hours.
+  // After 24 h the skip record is auto-deleted by findCandidate() and the
+  // profile re-enters the pool — but ONLY if that user was active (lastSeen)
+  // within the last 24 hours.  Idle / inactive users remain hidden.
+  //
   bot.callbackQuery(/^skip:(\d+)$/, async (ctx) => {
     await ctx.answerCallbackQuery("❌ Skipped");
     const targetId = parseInt(ctx.match[1]);
@@ -245,11 +265,20 @@ export function registerFindHandlers(bot: Bot<BotContext>) {
   });
 
   // ─── Report ───────────────────────────────────────────────────────────────
+  //
+  // Report flow:
+  //   1. User taps Report → category keyboard appears
+  //   2. User picks category → report is saved
+  //   3. System checks unique reporter count:
+  //        ≥ 3 reporters → auto shadow-ban (profile hidden, user doesn't know)
+  //        ≥ 5 reporters → auto full-ban   (account disabled)
+  //   4. Admins are always notified so they can review and override
+  //
   bot.callbackQuery(/^report:(\d+)$/, async (ctx) => {
     await ctx.answerCallbackQuery();
     const targetId = parseInt(ctx.match[1]);
     const { reportKeyboard } = await import("../keyboards");
-    await ctx.reply("🚩 <b>Report User</b>\n\nSelect reason:", {
+    await ctx.reply("🚩 <b>Report User</b>\n\nSelect the reason for reporting:", {
       parse_mode: "HTML",
       reply_markup: reportKeyboard(targetId),
     });
@@ -257,13 +286,50 @@ export function registerFindHandlers(bot: Bot<BotContext>) {
 
   bot.callbackQuery(/^rcat:(\d+):(.+)$/, async (ctx) => {
     await ctx.answerCallbackQuery("🚩 Report submitted!");
-    const targetId = parseInt(ctx.match[1]);
-    const category = ctx.match[2];
-    const me = await findUserByTelegramId(ctx.from.id);
+    const targetId  = parseInt(ctx.match[1]);
+    const category  = ctx.match[2];
+    const me        = await findUserByTelegramId(ctx.from.id);
     if (!me) return;
-    const { reportUser } = await import("../db");
-    await reportUser(me.id, targetId, category);
-    await ctx.reply("🚩 Report submitted. Our team will review it.\n\nContinuing...");
+
+    const target = await findUserById(targetId);
+
+    // Save report + run auto-action
+    const { autoAction } = await reportUser(me.id, targetId, category);
+
+    // Always notify admins about the new report
+    const { ADMIN_IDS } = await import("../constants");
+    const adminMsg =
+      `🚩 <b>New Report</b>\n\n` +
+      `📌 Category: <b>${category}</b>\n` +
+      `👤 Reporter: ${me.name} (TG: ${me.telegramId})\n` +
+      `🎯 Reported: ${target?.name ?? "Unknown"} (ID: ${targetId})\n` +
+      (autoAction !== "none"
+        ? `\n⚡ <b>Auto-action taken: ${autoAction === "ban" ? "FULL BAN" : "SHADOW BAN"}</b>`
+        : `\nActions:\n/ban_${targetId} &lt;reason&gt;\n/shadow_${targetId}`);
+
+    for (const adminId of ADMIN_IDS) {
+      await ctx.api.sendMessage(adminId, adminMsg, { parse_mode: "HTML" }).catch(() => {});
+    }
+
+    // Tell the reported user if they were auto-banned (full ban only)
+    if (autoAction === "ban" && target) {
+      await ctx.api
+        .sendMessage(
+          target.telegramId,
+          "🚫 <b>Account Suspended</b>\n\nYour account has been suspended due to multiple community reports.\n\nContact support if you believe this is a mistake.",
+          { parse_mode: "HTML" }
+        )
+        .catch(() => {});
+    }
+
+    let replyMsg = "🚩 Report submitted. Our team will review it.\n\nContinuing...";
+    if (autoAction === "shadow_ban") {
+      replyMsg = "🚩 Report submitted. This profile has been flagged and restricted.\n\nContinuing...";
+    } else if (autoAction === "ban") {
+      replyMsg = "🚩 Report submitted. This account has been suspended.\n\nContinuing...";
+    }
+
+    await ctx.reply(replyMsg);
     await doFind(ctx);
   });
 
@@ -294,8 +360,8 @@ export function registerFindHandlers(bot: Bot<BotContext>) {
   bot.callbackQuery(/^ice:(\d+):(\d+)$/, async (ctx) => {
     await ctx.answerCallbackQuery("💌 Sent!");
     const targetTelegramId = parseInt(ctx.match[1]);
-    const msgIdx = parseInt(ctx.match[2]);
-    const me = await findUserByTelegramId(ctx.from.id);
+    const msgIdx           = parseInt(ctx.match[2]);
+    const me               = await findUserByTelegramId(ctx.from.id);
     if (!me) return;
 
     const iceBreaker = ICE_BREAKERS[msgIdx];

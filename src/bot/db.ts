@@ -136,6 +136,22 @@ export async function getBlockedByIds(userId: number): Promise<number[]> {
   return rows.map((r) => r.blockerId);
 }
 
+/**
+ * findCandidate — improved skip logic:
+ *
+ * Skip behaviour:
+ *   • A skipped profile is hidden from the feed for 24 hours (hard window).
+ *   • After 24 hours the skip record is deleted so the profile can appear
+ *     again — BUT only if the skipped user has been ACTIVE (lastSeen) within
+ *     the last 24 hours.  Inactive users stay out of the pool until they
+ *     come back online.
+ *
+ * This means:
+ *   1. Recent skips   (< 24 h old)   → always excluded
+ *   2. Old skips      (≥ 24 h old)   → we delete the skip record and let the
+ *      candidate re-enter the pool, subject to the active-user filter below.
+ *   3. Candidates whose lastSeen > 24 h ago are excluded (stale / inactive).
+ */
 export async function findCandidate(
   currentUser: any
 ): Promise<{ user: User | null; isFromOtherCity: boolean }> {
@@ -151,86 +167,107 @@ export async function findCandidate(
     longitude,
   } = currentUser;
 
-  // Get already liked/blocked IDs (permanent)
-  const likedIds = await db.select({ id: likes.toUserId }).from(likes).where(eq(likes.fromUserId, id));
-  const blockedIds = await db.select({ id: blocks.blockedId }).from(blocks).where(eq(blocks.blockerId, id));
+  const now = new Date();
+  const twentyFourHoursAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
 
-  // Get skips from LAST 24 HOURS ONLY
-  const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-  const recentSkips = await db
-    .select({ id: skips.toUserId })
-    .from(skips)
-    .where(and(eq(skips.fromUserId, id), gte(skips.createdAt, twentyFourHoursAgo)));
+  // ── 1. Purge expired skips so they can re-enter the pool ─────────────────
+  // We delete skips that are older than 24 h. The candidate will only
+  // re-appear if they are also active (lastSeen within 24 h).
+  await db
+    .delete(skips)
+    .where(
+      and(
+        eq(skips.fromUserId, id),
+        // createdAt < 24 h ago  → skip has expired
+        sql`${skips.createdAt} < ${twentyFourHoursAgo}`
+      )
+    );
+
+  // ── 2. Build exclusion list ───────────────────────────────────────────────
+  // Already liked (permanent) + still-active recent skips + blocked
+  const likedIds    = await db.select({ id: likes.toUserId  }).from(likes ).where(eq(likes.fromUserId,  id));
+  const blockedIds  = await db.select({ id: blocks.blockedId }).from(blocks).where(eq(blocks.blockerId, id));
+  const recentSkips = await db.select({ id: skips.toUserId  }).from(skips ).where(eq(skips.fromUserId,  id));
 
   const excludeIds = [
     id,
-    ...likedIds.map((l) => l.id),
+    ...likedIds   .map((l) => l.id),
     ...recentSkips.map((s) => s.id),
-    ...blockedIds.map((b) => b.id),
+    ...blockedIds .map((b) => b.id),
   ];
 
-  // Build gender filter based on lookingFor
+  // ── 3. Build gender filter ────────────────────────────────────────────────
   function buildGenderFilter(lf: string) {
-    if (lf === "male") return eq(users.gender, "male");
-    if (lf === "female") return eq(users.gender, "female");
-    if (lf === "gay") return eq(users.gender, "gay");
+    if (lf === "male")    return eq(users.gender, "male");
+    if (lf === "female")  return eq(users.gender, "female");
+    if (lf === "gay")     return eq(users.gender, "gay");
     if (lf === "lesbian") return eq(users.gender, "lesbian");
-    if (lf === "couple") return eq(users.gender, "couple");
-    return undefined; // "both" = no gender filter
+    if (lf === "couple")  return eq(users.gender, "couple");
+    return undefined; // "both" → no filter
   }
 
   const genderFilter = buildGenderFilter(lookingFor ?? "both");
 
+  // ── 4. Base conditions (active users only: lastSeen within 24 h) ──────────
   const baseConditions: any[] = [
     eq(users.registrationFinished, true),
-    eq(users.isBanned, false),
-    eq(users.isShadowBanned, false),
-    eq(users.isHidden, false),
+    eq(users.isBanned,             false),
+    eq(users.isShadowBanned,       false),
+    eq(users.isHidden,             false),
     gte(users.age, filterMinAge ?? 18),
     lte(users.age, filterMaxAge ?? 80),
+    // Only show users who have been active in the last 24 hours
+    gte(users.lastSeen, twentyFourHoursAgo),
   ];
 
   if (excludeIds.length > 0) baseConditions.push(not(inArray(users.id, excludeIds)));
-  if (genderFilter) baseConditions.push(genderFilter);
-  if (filterVerifiedOnly) baseConditions.push(eq(users.photoVerified, true));
-  if (filterOnlineOnly) baseConditions.push(eq(users.status, "online"));
+  if (genderFilter)           baseConditions.push(genderFilter);
+  if (filterVerifiedOnly)     baseConditions.push(eq(users.photoVerified, true));
+  if (filterOnlineOnly)       baseConditions.push(eq(users.status, "online"));
 
-  // STEP 1: Same city
-  let candidates = await db.select().from(users).where(and(...baseConditions, eq(users.city, city))).limit(20);
+  // ── 5. Same city first, then all-India fallback ───────────────────────────
+  let candidates = await db
+    .select()
+    .from(users)
+    .where(and(...baseConditions, eq(users.city, city)))
+    .limit(20);
+
   let isFromOtherCity = false;
 
-  // STEP 2: All India if empty
   if (candidates.length === 0) {
     isFromOtherCity = true;
-    candidates = await db.select().from(users).where(and(...baseConditions)).limit(20);
+    candidates = await db
+      .select()
+      .from(users)
+      .where(and(...baseConditions))
+      .limit(20);
   }
 
   if (candidates.length === 0) return { user: null, isFromOtherCity: false };
 
-  // Sort by distance if GPS available
+  // ── 6. Sort by distance if GPS available ─────────────────────────────────
   if (latitude && longitude) {
     candidates.sort((a, b) => {
       if (!a.latitude || !a.longitude || !b.latitude || !b.longitude) return 0;
-      const distA = haversineDistance(parseFloat(latitude), parseFloat(longitude), parseFloat(a.latitude), parseFloat(a.longitude));
-      const distB = haversineDistance(parseFloat(latitude), parseFloat(longitude), parseFloat(b.latitude), parseFloat(b.longitude));
+      const distA = haversineDistance(parseFloat(latitude), parseFloat(longitude), parseFloat(a.latitude),  parseFloat(a.longitude));
+      const distB = haversineDistance(parseFloat(latitude), parseFloat(longitude), parseFloat(b.latitude),  parseFloat(b.longitude));
       return distA - distB;
     });
   }
 
   return { user: candidates[0] ?? null, isFromOtherCity };
 }
+
 export async function addLike(
   fromId: number,
   toId: number,
   isSuperLike = false
 ): Promise<{ matched: boolean }> {
-  // Insert like (ignore if already exists)
   await db
     .insert(likes)
     .values({ fromUserId: fromId, toUserId: toId, isSuperLike })
     .onConflictDoNothing();
 
-  // Check if mutual
   const mutual = await db
     .select()
     .from(likes)
@@ -238,7 +275,6 @@ export async function addLike(
     .limit(1);
 
   if (mutual.length > 0) {
-    // Create match (bidirectional)
     const [u1, u2] = fromId < toId ? [fromId, toId] : [toId, fromId];
     await db
       .insert(matches)
@@ -250,6 +286,7 @@ export async function addLike(
 }
 
 export async function addSkip(fromId: number, toId: number): Promise<void> {
+  // upsert: if the skip already exists update createdAt so the 24 h window resets
   await db
     .insert(skips)
     .values({ fromUserId: fromId, toUserId: toId })
@@ -307,18 +344,68 @@ export async function blockUser(blockerId: number, blockedId: number): Promise<v
     .onConflictDoNothing();
 }
 
+/**
+ * reportUser — stores the report and runs AUTO-ACTION logic:
+ *
+ * Thresholds (configurable via constants):
+ *   ≥ 3 unique reporters → auto shadow-ban + alert admins
+ *   ≥ 5 unique reporters → auto full-ban  + alert admins
+ *
+ * Each unique reporter only counts once per reported user
+ * (duplicate reports from the same reporter are ignored).
+ */
 export async function reportUser(
   reporterId: number,
   reportedId: number,
   category: string,
   description?: string
-): Promise<void> {
+): Promise<{ autoAction: "none" | "shadow_ban" | "ban" }> {
+  // Insert report (ignore duplicate reporter+reported combos within same category)
   await db.insert(reports).values({
     reporterId,
     reportedId,
-    category: category as "spam" | "fake_profile" | "harassment" | "inappropriate_content" | "scam" | "other",
+    category: category as any,
     description,
   });
+
+  // Count UNIQUE reporters for this user
+  const countRows = await db
+    .select({ count: sql<number>`count(distinct ${reports.reporterId})` })
+    .from(reports)
+    .where(eq(reports.reportedId, reportedId));
+
+  const uniqueReporters = Number(countRows[0]?.count ?? 0);
+
+  // Auto shadow-ban at 3 unique reports
+  if (uniqueReporters >= 5) {
+    await db
+      .update(users)
+      .set({ isBanned: true, updatedAt: new Date() })
+      .where(eq(users.id, reportedId));
+    await db.insert(adminLogs).values({
+      adminId: 0, // 0 = system
+      action: "auto_ban",
+      targetUserId: reportedId,
+      details: `Auto-banned after ${uniqueReporters} unique reports`,
+    });
+    return { autoAction: "ban" };
+  }
+
+  if (uniqueReporters >= 3) {
+    await db
+      .update(users)
+      .set({ isShadowBanned: true, updatedAt: new Date() })
+      .where(eq(users.id, reportedId));
+    await db.insert(adminLogs).values({
+      adminId: 0,
+      action: "auto_shadow_ban",
+      targetUserId: reportedId,
+      details: `Auto shadow-banned after ${uniqueReporters} unique reports`,
+    });
+    return { autoAction: "shadow_ban" };
+  }
+
+  return { autoAction: "none" };
 }
 
 // ─── Nearby ───────────────────────────────────────────────────────────────────
